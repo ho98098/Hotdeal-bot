@@ -85,6 +85,7 @@ MODEL_RE = re.compile(r"\b[A-Z]{1,5}-?[A-Z]?\d{2,}[A-Z0-9]*\b")
 
 def clean_query(name):
     """핫딜 글 제목에서 검색에 방해되는 말(괄호, 배송·관세 문구 등)을 걷어냄."""
+    name = re.sub(r"\d{1,3}(?:,\d{3})+\s*원?|\d{3,}\s*원", " ", name)   # 제목에 섞인 가격
     return re.sub(r"\s+", " ", NOISE_RE.sub(" ", name)).strip()
 
 

@@ -608,3 +608,8 @@ def test_dead_board_rests(tmp_path):
     app.fetch = dead
     app.check_boards(); app.check_boards()
     assert len(calls) == 1 and "연결 안 되는 게시판: 뽐뿌" in app.status_report()
+
+
+def test_price_in_name_is_ignored():
+    assert market.clean_query("쟌슨빌 부대찌개 500g 3팩 13,150원") == "쟌슨빌 부대찌개 500g 3팩"
+    assert market.past_price("쟌슨빌 부대찌개 500g 3팩 12,000원", "쟌슨빌 부대찌개 500g 3팩 13,150원", 13150, True) == 13150
