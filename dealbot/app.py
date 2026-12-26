@@ -44,10 +44,18 @@ HELP = (
 )
 
 
+class PriceSitesOff(Exception):
+    """가격비교 사이트가 모두 접속을 막아 조회를 쉬는 중."""
+
+
 class App:
+    SITES = (("다나와", "search"), ("에누리", "search_enuri"))
+    SITE_REST = 24 * 3600      # 접속이 거부되면 하루 쉬었다가 한 번만 다시 확인
+    SRC_REST = 3600            # 게시판 연결이 안 되면 1시간 쉼
+
     def __init__(self, cfg, store, tg, search_fn=None, fetch_fn=None, react_fn=None):
         self.cfg, self.store, self.tg = cfg, store, tg
-        self.search = search_fn or market.search_all
+        self.search = search_fn or self._search_sites
         self.lookup_ok = self.lookup_fail = 0
         self.fetch = fetch_fn or sources.fetch_source
         self.react = react_fn or sources.fetch_reaction
@@ -106,7 +114,7 @@ class App:
             elif cmd == "/history":
                 self.tg.send(self.history_report(arg))
             elif cmd == "/price" and arg:
-                self.tg.send(self.price_report(arg))
+                self.tg.send(self.price_report(arg), links=market.price_links(arg))
             elif cmd in ("/category", "/categories", "/카테고리"):
                 cats = self.categories()
                 self.tg.send("\n\n".join(f"[{c}]\n" + ", ".join(k) for c, k in cats.items()) or "카테고리가 없어요.")
@@ -155,6 +163,79 @@ class App:
             self._in_tick = False
         self.store.set_meta("heartbeat", time.time())
 
+    def _resting(self, key):
+        return time.time() < float(self.store.get_meta(key, 0) or 0)
+
+    def _search_sites(self, query):
+        """다나와·에누리 조회. 접속을 거부(403·429)한 사이트는 하루 동안 요청하지 않음."""
+        out, tried, error = [], 0, None
+        for site, fn in self.SITES:
+            key = "site_off:" + site
+            if self._resting(key):
+                continue
+            tried += 1
+            try:
+                out += getattr(market, fn)(query)
+                self.store.set_meta(key, 0)
+            except Exception as e:
+                error = e
+                code = getattr(getattr(e, "response", None), "status_code", None)
+                if code in (403, 429):
+                    log.warning("%s 접속 거부(%s): 하루 쉼", site, code)
+                    self.store.set_meta(key, time.time() + self.SITE_REST)
+        if all(self._resting("site_off:" + site) for site, _ in self.SITES):
+            self.price_state(False)
+            raise PriceSitesOff()
+        if error and not out:
+            raise error
+        self.price_state(True)
+        return out
+
+    def price_state(self, ok):
+        """시세 조회 가능 여부가 바뀔 때만 한 번 알림."""
+        down = self.store.get_meta("price_down") == "1"
+        if ok and down:
+            self.store.set_meta("price_down", 0)
+            self.tg.send("다나와·에누리 시세 조회가 다시 돼요. 시세 비교 알림을 다시 켰어요.")
+        elif not ok and not down:
+            self.store.set_meta("price_down", 1)
+            self.tg.send("다나와·에누리가 봇의 접속을 막아서 시세 조회에 실패했어요.\n"
+                         "그동안은 지난 핫딜 가격과 추천·댓글 반응으로 골라 드려요.\n"
+                         "하루 한 번만 다시 확인하고, 풀리면 알려드릴게요. 이 안내는 반복해서 보내지 않아요.")
+
+    def price_down(self):
+        return self.store.get_meta("price_down") == "1"
+
+    # ---------- 지난 핫딜 가격과 비교 ----------
+    def past_deals(self, name, category, days=180):
+        """같은 상품의 지난 핫딜 [(시각, 환산 가격, 출처)]"""
+        unit = category in self.cfg.get("unit_compare_categories", ["식품", "생활용품"])
+        out = []
+        for ts, n, p, src in self.store.deals_since(days):
+            v = market.past_price(name, n, p, unit)
+            if v:
+                out.append((ts, v, src))
+        return out
+
+    def past_note(self, price, past):
+        """(지난 최저가보다 얼마나 싼지, 알림에 붙일 문장)"""
+        if not past or not price:
+            return 0.0, ""
+        ts, low, _ = min(past, key=lambda x: x[1])
+        off = market.discount(price, low)
+        day = time.strftime("%m-%d", time.gmtime(ts + 9 * 3600))
+        cmp = f"{off:.0%} 저렴" if off >= 0.005 else f"{-off:.0%} 비쌈" if off <= -0.005 else "같은 가격"
+        return off, f"지난 핫딜 최저 {won(low)} ({day}, {len(past)}번 중) 대비 {cmp}"
+
+    def match_watch(self, title):
+        """관심 제품 이름의 단어가 글 제목에 모두 있으면 그 이름."""
+        t = title.lower().replace(" ", "")
+        for name, _ in self.store.watch_list():
+            toks = market._tokens(name)
+            if toks and all(x in t for x in toks):
+                return name
+        return None
+
     def lookup(self, query):
         self.tick()
         query = market.clean_query(query) or query
@@ -162,15 +243,32 @@ class App:
             tops, rest = market.best_per_mall(self.search(query), query)
             self.lookup_ok += 1
             return tops + rest  # 첫 항목 = 사이트별 대표 중 가장 싼 것
+        except PriceSitesOff:
+            return None
         except Exception as e:
             self.lookup_fail += 1
             log.warning("시세 조회 실패 %s: %s", query, e)
             return None
         finally:
-            time.sleep(self.delay)
+            if not self.price_down():
+                time.sleep(self.delay)
+
+    def past_report(self, query):
+        toks = market._tokens(query)
+        hits = [(p, ts, n, s) for ts, n, p, s in self.store.deals_since(180)
+                if toks and all(x in n.lower().replace(" ", "") for x in toks)]
+        if not hits:
+            return "봇이 기록한 지난 핫딜은 아직 없어요."
+        lines = ["지난 핫딜 (싼 순서)"]
+        for p, ts, n, s in sorted(hits)[:5]:
+            lines.append(f"- {won(p)} · {n} ({time.strftime('%m-%d', time.gmtime(ts + 9 * 3600))}, {s})")
+        return "\n".join(lines)
 
     def price_report(self, query):
         items = self.lookup(query)
+        if items is None and self.price_down():
+            return (f"'{query}'\n다나와·에누리가 접속을 막고 있어 시세는 아래 버튼으로 확인해 주세요.\n\n"
+                    + self.past_report(query) + "\n" + "\n".join(self.shop_lines(query))).strip()
         if items is None:
             return f"'{query}' 시세 조회에 실패했어요. 잠시 뒤 다시 시도해 주세요."
         if not items:
@@ -255,6 +353,9 @@ class App:
     def add_report(self, name):
         """관심 제품 등록 직후 지금 찾은 상품과 가격을 보여주고 첫 기록으로 저장."""
         items = self.lookup(name)
+        if items is None and self.price_down():
+            return (f"등록했어요: {name}\n지금은 시세 조회가 막혀 있어서, 핫딜 게시판에 이 제품이 올라오면 알려드릴게요.\n\n"
+                    + self.past_report(name))
         if items is None:
             return f"등록했어요: {name}\n지금은 시세 조회에 실패해서, 다음 확인 때 다시 찾아볼게요."
         if not items:
@@ -305,6 +406,7 @@ class App:
         기존 메시지에 출처만 덧붙임. 새로 보냈으면 True."""
         recent = [r for r in json.loads(self.store.get_meta("recent_alerts") or "[]") if time.time() - r["ts"] < 86400]
         toks = market._tokens(market.clean_query(name) or name)
+        links = market.price_links(name)
         for r in recent:
             # 가격이 같거나 3% 이내로 비싸면 같은 특가 (더 싸면 새로 알림)
             same_price = (not price and not r["price"]) or (price and r["price"] and r["price"] <= price <= 1.03 * r["price"])
@@ -317,10 +419,10 @@ class App:
                 if source not in r["sources"]:
                     r["sources"].append(source)
                     if r.get("msg_id"):
-                        self.tg.edit(r["msg_id"], r["text"] + "\n(같은 특가: " + ", ".join(r["sources"][1:]) + ")")
+                        self.tg.edit(r["msg_id"], r["text"] + "\n(같은 특가: " + ", ".join(r["sources"][1:]) + ")", links=links)
                 self.store.set_meta("recent_alerts", json.dumps(recent, ensure_ascii=False))
                 return False
-        msg_id = self.tg.send(text)
+        msg_id = self.tg.send(text, links=links)
         recent.append({"ts": time.time(), "toks": sorted(toks), "price": price, "msg_id": msg_id,
                        "text": text, "sources": [source]})
         self.store.set_meta("recent_alerts", json.dumps(recent[-200:], ensure_ascii=False))
@@ -328,12 +430,17 @@ class App:
 
     def status_report(self):
         g = lambda k: self.store.get_meta(k, "-")
+        names = {x["name"] for x in self.cfg.get("sources", []) + self.cfg.get("popular", [])}
+        bad = sorted(n for n in names if self._resting("src_off:" + n))
         hb = self.store.get_meta("heartbeat")
         alive = f"{int(time.time() - float(hb))}초 전" if hb else "-"
         return (f"봇 응답 확인: {alive}\n마지막 특가 확인: {g('last_run')}\n"
                 f"게시판 새 글 {g('last_new')}개 중 카테고리 해당 {g('last_matched')}개, 시세 비교 {g('last_compared')}개\n"
                 f"오늘 보낸 특가 알림: {g('alerts_' + time.strftime('%Y-%m-%d'))}건\n"
                 f"반응 확인 대기 중인 특가: {len(self._pending())}개\n"
+                f"시세 조회: {'막힘 (하루 한 번 재확인)' if self.price_down() else '정상'}\n"
+                f"쌓인 핫딜 가격 기록: {self.store.deal_count()}개\n"
+                + (f"연결 안 되는 게시판: {', '.join(bad)}\n" if bad else "") +
                 f"관심 제품 {len(self.store.watch_list())}개, 확인 주기 {self.cfg.get('interval_minutes', 5)}분")
 
     def cat_excludes(self):
@@ -363,30 +470,53 @@ class App:
                 continue
             if every:
                 self.store.set_meta(last_key, time.time())
+            if self._resting("src_off:" + src["name"]):
+                continue
             try:
                 deals = self.fetch(src)
             except Exception as e:
                 log.warning("수집 실패 %s: %s", src.get("name"), e)
+                self.store.set_meta("src_off:" + src["name"], time.time() + self.SRC_REST)
                 continue
             for d in deals:
                 self.rss_react[d.id] = (d.votes, d.downvotes, d.comments)
                 if self.store.is_seen(d.id):
+                    if d.price and not d.ended:
+                        self.store.deal_add(d.id, d.name, d.price, d.source)  # 이미 본 글도 가격 기록에 포함
                     continue
                 self.store.mark_seen(d.id)
                 new += 1
                 if d.ended or self.is_blocked(d.title):
                     continue
                 d.category = sources.match_category(d.title, cats, self.cat_excludes())
+                past = self.past_deals(d.name, d.category) if d.price else []
+                if d.price:
+                    self.store.deal_add(d.id, d.name, d.price, d.source)
+                poff, pnote = self.past_note(d.price, past)
+                # 시세 조회가 막힌 동안 관심 제품은 게시판 글로 추적
+                watched = self.match_watch(d.title) if self.price_down() else None
+                if watched:
+                    sent += self.notify(
+                        f"[관심 제품] '{watched}' 핫딜이 올라왔어요\n{d.name}\n"
+                        + (f"특가 {won(d.price)}\n" if d.price else "") + (pnote + "\n" if pnote else "")
+                        + f"{d.mall or '-'} · {d.source}\n{d.link}", d.name, d.price, d.source)
+                    continue
                 if not d.category or (d.price and d.price < min_price):
                     continue
                 matched += 1
                 items = self.lookup(d.name) if d.price else None
                 ref, top = market.market_price(items or [])
+                if not ref and 0.05 <= poff < 0.7:
+                    # 같은 상품의 지난 핫딜 최저가보다 5% 이상 싸면 반응을 기다리지 않고 알림
+                    sent += self.notify(
+                        f"[{d.category}] 지난 핫딜보다 {poff:.0%} 저렴\n{d.name}\n특가 {won(d.price)}\n{pnote}\n"
+                        f"{d.mall or '-'} · {d.source}\n{d.link}", d.name, d.price, d.source)
+                    continue
                 if not ref:
                     # 가격비교 사이트에 없는 특가(기프티콘·앱 쿠폰 등)도 카테고리에 맞으면 알림
                     # 바로 보내지 않고 대기 목록에 넣어 추천·댓글 반응을 확인한 뒤 보냄
                     if self.cfg.get("notify_unmatched", True):
-                        self.pending_add(d)
+                        self.pending_add(d, pnote)
                     continue
                 compared += 1
                 # 수량이 다르면 특가 수량 기준으로 시세 환산 (예: 12봉 vs 5봉)
@@ -426,10 +556,10 @@ class App:
     def _save_pending(self, items):
         self.store.set_meta("pending", json.dumps(items, ensure_ascii=False))
 
-    def pending_add(self, d):
+    def pending_add(self, d, note=""):
         items = self._pending()
         items.append({"id": d.id, "source": d.source, "link": d.link, "title": d.title, "name": d.name,
-                      "price": d.price, "category": d.category, "mall": d.mall, "ts": time.time(), "checked": 0})
+                      "price": d.price, "category": d.category, "mall": d.mall, "ts": time.time(), "checked": 0, "note": note})
         self._save_pending(items[-300:])
 
     def judge(self, r):
@@ -487,6 +617,7 @@ class App:
             mins = int((now - p["ts"]) / 60)
             text = (f"[{p['category']}] 새 핫딜 (시세 비교 불가 · 반응 확인됨)\n{p['name']}\n"
                     + (f"특가 {won(p['price'])}\n" if p["price"] else "")
+                    + (p["note"] + "\n" if p.get("note") else "")
                     + f"추천 {r['votes']} · 댓글 {r['comments']} ({mins}분 후 확인)"
                     + (f"\n⚠ {why}" if why else "")
                     + f"\n{p['mall'] or '-'} · {p['source']}\n{p['link']}")
@@ -500,10 +631,13 @@ class App:
         sent = 0
         first = self.store.get_meta("popular_init") is None
         for src in self.cfg.get("popular", []):
+            if self._resting("src_off:" + src["name"]):
+                continue
             try:
                 deals = self.fetch(src)
             except Exception as e:
                 log.warning("인기글 수집 실패 %s: %s", src.get("name"), e)
+                self.store.set_meta("src_off:" + src["name"], time.time() + self.SRC_REST)
                 continue
             for d in deals:
                 key = "pop:" + d.id
@@ -568,18 +702,20 @@ class App:
         return sent
 
     def run_once(self):
+        self.lookup_ok = self.lookup_fail = 0
         n = self.check_boards() + self.check_pending() + self.check_popular() + self.check_watchlist()
         # 한국 시간으로 기록
         self.store.set_meta("last_run", time.strftime("%m-%d %H:%M", time.gmtime(time.time() + 9 * 3600)))
         if n:
             k = "alerts_" + time.strftime("%Y-%m-%d")
             self.store.set_meta(k, int(self.store.get_meta(k, 0)) + n)
-        # 시세 조회가 전부 실패하면 (사이트 차단 등) 하루 한 번 알려줌
+        # 접속 거부가 아닌 오류로 시세 조회가 모두 실패하면 되살아날 때까지 한 번만 알림
         if self.lookup_fail and not self.lookup_ok:
-            today = time.strftime("%Y-%m-%d")
-            if self.store.get_meta("fail_notice") != today:
-                self.store.set_meta("fail_notice", today)
-                self.tg.send(f"주의: 이번 확인에서 시세 조회가 {self.lookup_fail}번 모두 실패했어요.")
+            if self.store.get_meta("lookup_err") != "1":
+                self.store.set_meta("lookup_err", 1)
+                self.tg.send("시세 조회가 모두 실패했어요. 다음 확인 때 계속 다시 시도할게요.")
+        elif self.lookup_ok:
+            self.store.set_meta("lookup_err", 0)
         return n
 
     def serve(self, hours=5.7, save=None, save_every=600):

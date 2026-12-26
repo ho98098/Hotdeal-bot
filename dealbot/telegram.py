@@ -7,18 +7,24 @@ class Telegram:
         self.base = f"https://api.telegram.org/bot{token}"
         self.chat_id = str(chat_id)
 
-    def send(self, text):
+    @staticmethod
+    def _markup(links):
+        return {"reply_markup": {"inline_keyboard": [[{"text": t, "url": u} for t, u in links]]}} if links else {}
+
+    def send(self, text, links=None):
         r = requests.post(
             f"{self.base}/sendMessage",
-            json={"chat_id": self.chat_id, "text": text, "disable_web_page_preview": False},
+            json={"chat_id": self.chat_id, "text": text, "disable_web_page_preview": False,
+                  **self._markup(links)},
             timeout=15,
         )
         r.raise_for_status()
         return r.json().get("result", {}).get("message_id")
 
-    def edit(self, message_id, text):
+    def edit(self, message_id, text, links=None):
         r = requests.post(f"{self.base}/editMessageText",
-                          json={"chat_id": self.chat_id, "message_id": message_id, "text": text}, timeout=15)
+                          json={"chat_id": self.chat_id, "message_id": message_id, "text": text,
+                                **self._markup(links)}, timeout=15)
         return r.ok
 
     def set_commands(self, commands):

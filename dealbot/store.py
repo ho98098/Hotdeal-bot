@@ -14,6 +14,7 @@ class Store:
             CREATE INDEX IF NOT EXISTS idx_prices ON prices(key, ts);
             CREATE TABLE IF NOT EXISTS watch(name TEXT PRIMARY KEY, last_alert INTEGER);
             CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS deals(id TEXT PRIMARY KEY, ts REAL, name TEXT, price INTEGER, source TEXT);
             """
         )
         self.compact()
@@ -79,6 +80,20 @@ class Store:
             q += " AND ts>=?"
             a.append(time.time() - days * 86400)
         return self.db.execute(q + " ORDER BY ts", a).fetchall()
+
+    # --- 핫딜 가격 기록 ---
+    def deal_add(self, deal_id, name, price, source, ts=None):
+        self.db.execute("INSERT OR IGNORE INTO deals VALUES(?,?,?,?,?)",
+                        (deal_id, ts or time.time(), name, int(price), source))
+        self.db.execute("DELETE FROM deals WHERE ts<?", (time.time() - 365 * 86400,))
+        self.db.commit()
+
+    def deals_since(self, days):
+        return self.db.execute("SELECT ts, name, price, source FROM deals WHERE ts>=? ORDER BY ts",
+                               (time.time() - days * 86400,)).fetchall()
+
+    def deal_count(self):
+        return self.db.execute("SELECT COUNT(*) FROM deals").fetchone()[0]
 
     # --- 관심 제품 ---
     def watch_add(self, name):

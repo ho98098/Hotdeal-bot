@@ -14,10 +14,11 @@ RSS = """<?xml version="1.0" encoding="UTF-8"?><rss><channel>
 class FakeTG:
     chat_id = "1"
     def __init__(self): self.sent, self.queue = [], []
-    def send(self, t):
+    def send(self, t, links=None):
+        self.links = links
         self.sent.append(t)
         return len(self.sent)
-    def edit(self, mid, t):
+    def edit(self, mid, t, links=None):
         self.sent[mid - 1] = t
         return True
     def set_commands(self, c): self.commands = c
@@ -527,3 +528,83 @@ def test_source_default_mall(monkeypatch):
     monkeypatch.setattr(sources.requests, "get", lambda *a, **k: R())
     d = sources.fetch_source({"name": "알리뽐뿌", "url": "u", "mall": "알리"})[0]
     assert d.mall == "알리"
+
+
+def _http_error(code):
+    import requests
+    r = requests.Response(); r.status_code = code
+    return requests.HTTPError(str(code), response=r)
+
+
+def _board_app(tmp_path, feed, categories=None):
+    cfg = {"categories": categories or {"식품": ["라면", "우유"], "전자제품": ["이어폰", "버즈"]},
+           "sources": [{"name": "뽐뿌", "url": "u"}], "request_delay_seconds": 0}
+    tg = FakeTG()
+    def fetch(s):
+        return [sources.Deal(s["name"], i, t, *(lambda m, n, p: (n, m, p))(*sources.parse_title(t)), "http://p/" + i)
+                for i, t in feed]
+    return App(cfg, Store(str(tmp_path / "b.db")), tg, fetch_fn=fetch), tg
+
+
+def test_blocked_sites_rest_and_notify_once(tmp_path, monkeypatch):
+    calls = []
+    state = {"ok": False}
+    def site(q):
+        calls.append(q)
+        if not state["ok"]:
+            raise _http_error(403)
+        return items(50000, title=q)
+    monkeypatch.setattr(market, "search", site); monkeypatch.setattr(market, "search_enuri", site)
+    app, tg = _board_app(tmp_path, [])
+    app.store.watch_add("하겐다즈 파인트")
+    for _ in range(5):
+        app.run_once()
+    assert len(calls) == 2                                   # 사이트마다 한 번만 요청
+    assert len(tg.sent) == 1 and "반복해서 보내지 않아요" in tg.sent[0]
+    for site_name, _ in app.SITES:                            # 하루 뒤에도 막혀 있으면 조용히 다시 쉼
+        app.store.set_meta("site_off:" + site_name, 1)
+    app.run_once()
+    assert len(calls) == 4 and len(tg.sent) == 1
+    state["ok"] = True
+    for site_name, _ in app.SITES:
+        app.store.set_meta("site_off:" + site_name, 1)
+    app.run_once()
+    assert any("다시 돼요" in t for t in tg.sent) and not app.price_down()
+
+
+def test_past_price_matching():
+    f = market.past_price
+    assert f("농심 신라면 120g 40개", "농심 신라면 120g 20개", 14000, True) == 28000
+    assert f("농심 신라면 40봉", "농심 신라면 건면 순한맛 40봉", 1, True) is None
+    assert f("농심 신라면 40봉", "농심 신라면", 1, True) is None
+    assert f("삼성 갤럭시 버즈3 프로", "삼성 갤럭시 버즈4 프로", 1, False) is None
+    assert f("삼성 갤럭시 버즈3 프로", "갤럭시 버즈3 프로", 150000, False) == 150000
+
+
+def test_past_deal_alert_links_and_watch(tmp_path, monkeypatch):
+    def blocked(q): raise _http_error(403)
+    monkeypatch.setattr(market, "search", blocked); monkeypatch.setattr(market, "search_enuri", blocked)
+    feed = [("1", "[쿠팡] 농심 신라면 40봉 (28,000원/무료)")]
+    app, tg = _board_app(tmp_path, feed)
+    app.check_boards()
+    assert app._pending() and app.store.deal_count() == 1     # 첫 글: 비교할 기록 없음 -> 반응 대기
+    feed.append(("2", "[G마켓] 농심 신라면 40봉 (22,400원/무료)"))
+    assert app.check_boards() == 1
+    assert "지난 핫딜보다 20% 저렴" in tg.sent[-1] and "28,000원" in tg.sent[-1]
+    assert [t for t, _ in tg.links] == ["다나와 시세", "네이버 쇼핑"]
+    feed.append(("3", "[11번가] 농심 신라면 40봉 (30,800원/무료)"))
+    assert app.check_boards() == 0 and "비쌈" in app._pending()[-1]["note"]
+    app.store.watch_add("하겐다즈 파인트")
+    feed.append(("4", "[컬리] 하겐다즈 바닐라 파인트 473ml 4개 (27,000원/무료)"))
+    assert app.check_boards() == 1 and "'하겐다즈 파인트' 핫딜이 올라왔어요" in tg.sent[-1]
+    assert "22,400원" in app.price_report("신라면")
+    assert "막힘" in app.status_report()
+
+
+def test_dead_board_rests(tmp_path):
+    calls = []
+    app, _ = _board_app(tmp_path, [])
+    def dead(s): calls.append(1); raise OSError("timeout")
+    app.fetch = dead
+    app.check_boards(); app.check_boards()
+    assert len(calls) == 1 and "연결 안 되는 게시판: 뽐뿌" in app.status_report()

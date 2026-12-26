@@ -3,6 +3,7 @@
 import json
 import re
 import statistics
+import urllib.parse
 
 import requests
 from bs4 import BeautifulSoup
@@ -255,6 +256,39 @@ def qty_ratio(deal_title, item_title):
             r = a[dim] / b[dim]
             return r if 0.1 <= r <= 10 else None
     return None
+
+
+def _name_tokens(name, strip_qty):
+    s = clean_query(name) or name
+    s = s.replace(",", "")
+    if strip_qty:
+        s = MULT_RE.sub(" ", COUNT_RE.sub(" ", SIZE_RE.sub(" ", s)))
+    return _tokens(s)
+
+
+def past_price(name, past_name, past, unit_compare):
+    """지난 핫딜이 같은 상품이면 지금 수량 기준으로 환산한 가격, 아니면 None.
+    숫자가 든 단어(버즈3, G304 등)는 모두 같아야 하고, 수량을 한쪽만 알면 비교하지 않음."""
+    a, b = _name_tokens(name, unit_compare), _name_tokens(past_name, unit_compare)
+    if len(a) < 2 or len(b) < 2 or len(a & b) / len(a | b) < 0.65:
+        return None
+    digits = lambda t: {x for x in t if any(c.isdigit() for c in x)}
+    if digits(a) != digits(b):
+        return None
+    if not unit_compare:
+        return past
+    qa, qb = quantity(name), quantity(past_name)
+    if not qa and not qb:
+        return past
+    r = qty_ratio(name, past_name)
+    return int(past * r) if r and 1 / 3 <= r <= 3 else None
+
+
+def price_links(name):
+    """폰에서 눌러 시세를 확인하는 검색 링크."""
+    q = urllib.parse.quote(clean_query(name) or name)
+    return [("다나와 시세", "https://search.danawa.com/dsearch.php?query=" + q),
+            ("네이버 쇼핑", "https://search.shopping.naver.com/search/all?query=" + q)]
 
 
 def discount(price, reference):
